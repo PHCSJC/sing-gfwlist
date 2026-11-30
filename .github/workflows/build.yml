@@ -1,0 +1,150 @@
+name: Build gfwlist rule-set
+
+on:
+  workflow_dispatch:
+  schedule:
+    # gfwlist 每 6 小时自更新一次；每周一、周四 03:00 UTC（北京时间 11:00）跟一次。
+    - cron: '0 3 * * 1,4'
+  push:
+    branches: [ main ]
+    paths:
+      - 'build.py'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-gfwlist
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download sing-box
+        env:
+          SB_VERSION: '1.14.5'
+        run: |
+          set -euo pipefail
+          URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VERSION}/sing-box-${SB_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL "$URL" -o sb.tar.gz
+          tar xzf sb.tar.gz
+          mv "sing-box-${SB_VERSION}-linux-amd64/sing-box" ./sing-box
+          chmod +x ./sing-box
+          ./sing-box version
+
+      - name: Convert gfwlist
+        run: python3 build.py
+
+      - name: Compile rule-set
+        run: |
+          set -euo pipefail
+          ./sing-box rule-set compile cache/rule-set-src.json -o dist/gfwlist.srs
+          ls -lh dist/
+          head -c 4 dist/gfwlist.srs | xxd
+
+      - name: Verify rule-set
+        run: |
+          set -euo pipefail
+          SRS=dist/gfwlist.srs
+
+          check_hit() {
+            out=$(./sing-box rule-set match --format binary "$SRS" "$1" 2>&1 || true)
+            case "$out" in
+              *"match rules"*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          fail=0
+
+          # 必须命中：被墙的常见站，以及 gfwlist 里以关键字/通配符形式出现的条目。
+          echo "--- must HIT (blocked) ---"
+          for d in www.google.com youtube.com x.com twitter.com github.com \
+                   raw.githubusercontent.com api.openai.com claude.ai \
+                   fonts.gstatic.com dl.google.com cdn.ampproject.org \
+                   abc.blogspot.de www.pimg.tw akamaihd.net wordpress.com; do
+            if check_hit "$d"; then echo "  OK   $d"; else echo "  FAIL $d"; fail=1; fi
+          done
+
+          # 必须不命中：国内站。gfwlist 若误收，会把直连流量推给代理。
+          echo "--- must MISS (domestic) ---"
+          for d in baidu.com www.qq.com taobao.com jd.com bilibili.com \
+                   weixin.qq.com www.txrjy.com alipay.com www.gov.cn; do
+            if check_hit "$d"; then echo "  FAIL $d should not match"; fail=1; else echo "  OK   $d"; fi
+          done
+
+          exit $fail
+
+      - name: Read version
+        id: ver
+        run: |
+          set -euo pipefail
+          VERSION=$(cat dist/version)
+          echo "value=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION"
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+
+          # checkout@v4 在 pull_request 事件下是 detached HEAD，
+          # 直接 `git pull --rebase` 会报 "not currently on a branch"，
+          # 之后每次重试都同样失败。先切到真实分支。
+          git checkout -B main
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add dist/
+          if git diff --cached --quiet; then
+            echo "dist/ 无变化，跳过提交"
+            exit 0
+          fi
+
+          VER="${{ steps.ver.outputs.value }}"
+          git commit -m "Update gfwlist rule-set ${VER}"
+
+          for i in 1 2 3 4 5; do
+            if git push origin HEAD:main; then
+              echo "pushed on attempt $i"
+              exit 0
+            fi
+            echo "push rejected (attempt $i), syncing with origin/main"
+            git rebase --abort 2>/dev/null || true
+            git fetch origin main
+            if ! git rebase origin/main; then
+              echo "rebase conflict on attempt $i, keeping remote dist/"
+              git rebase --abort 2>/dev/null || true
+              git reset --hard origin/main
+              echo "ERROR: dist/ changed upstream while building; will rebuild next run"
+              exit 0
+            fi
+            sleep $((i * 3))
+          done
+          echo "ERROR: push failed after 5 attempts"
+          exit 1
+
+      - name: Publish release
+        if: github.event_name != 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.value }}
+          name: gfwlist ${{ steps.ver.outputs.value }}
+          files: |
+            dist/gfwlist.srs
+            dist/gfwlist.txt
+            dist/version
+          draft: false
+          prerelease: false
