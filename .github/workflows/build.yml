@@ -87,7 +87,7 @@ jobs:
           for d in baidu.com www.qq.com taobao.com jd.com bilibili.com \
                    weixin.qq.com www.txrjy.com alipay.com www.gov.cn \
                    single.com angle.cn eagle.com toggle.io triangle.org \
-                   mygooglerless-test.example.com; do
+                   mygoogtest.example.com; do
             if check_hit "$d"; then echo "  FAIL $d should not match"; fail=1; else echo "  OK   $d"; fi
           done
 
