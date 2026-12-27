@@ -38,10 +38,16 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.request
 from datetime import datetime, timezone
 
 SRC_URL = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"
+SRC_URLS = [
+    SRC_URL,
+    "https://cdn.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+    "https://gcore.jsdelivr.net/gh/gfwlist/gfwlist@master/gfwlist.txt",
+]
 UA = {"User-Agent": "sing-gfwlist-builder/1.1 (+https://github.com/PHCSJC/sing-gfwlist)"}
 CACHE = "cache"
 DIST = "dist"
@@ -87,7 +93,9 @@ def fetch(url, dest, attempts=3):
             return True
         except Exception as e:  # noqa: BLE001 - reported, then retried
             last = e
-            log("  retry %d/%d %s: %s" % (i, attempts, os.path.basename(dest), e))
+            log("  retry %d/%d %s (%s): %s" % (i, attempts, os.path.basename(dest), url, e))
+            if i < attempts:
+                time.sleep(i * 2)
     log("  FAILED  %-16s %s" % (os.path.basename(dest), last))
     return False
 
@@ -269,7 +277,12 @@ def main():
     os.makedirs(DIST, exist_ok=True)
 
     blob_path = os.path.join(CACHE, "gfwlist.b64")
-    if not fetch(SRC_URL, blob_path):
+    fetched = False
+    for u in SRC_URLS:
+        if fetch(u, blob_path):
+            fetched = True
+            break
+    if not fetched:
         if os.path.exists(blob_path):
             log("  -> using cached copy")
         else:
