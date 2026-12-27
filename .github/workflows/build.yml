@@ -69,19 +69,25 @@ jobs:
 
           fail=0
 
-          # 必须命中：被墙的常见站，以及 gfwlist 里以关键字/通配符形式出现的条目。
-          echo "--- must HIT (blocked) ---"
+          # 必须命中：常见被墙站点，以及 TLD 形式 (.gle/.goog) 和 keyword (google/blogspot)。
+          # 注：fonts.gstatic.com / dl.google.com 等 @@ 子域例外受限于 sing-box rule-set
+          # 无法从父域后缀 gstatic.com / google.com 中剪除，仍会命中（如需直连请在 profile
+          # 规则里把它们放在 gfwlist 之前）。
+          echo "--- must HIT (blocked / shadowed) ---"
           for d in www.google.com youtube.com x.com twitter.com github.com \
                    raw.githubusercontent.com api.openai.com claude.ai \
                    fonts.gstatic.com dl.google.com cdn.ampproject.org \
-                   abc.blogspot.de www.pimg.tw akamaihd.net wordpress.com; do
+                   abc.blogspot.de www.pimg.tw akamaihd.net wordpress.com \
+                   forms.gle pki.goog; do
             if check_hit "$d"; then echo "  OK   $d"; else echo "  FAIL $d"; fail=1; fi
           done
 
-          # 必须不命中：国内站。gfwlist 若误收，会把直连流量推给代理。
-          echo "--- must MISS (domestic) ---"
+          # 必须不命中：国内站，以及容易被错误短关键字 `gle` / `goog` 误伤的正常域名。
+          echo "--- must MISS (domestic & false-positive guards) ---"
           for d in baidu.com www.qq.com taobao.com jd.com bilibili.com \
-                   weixin.qq.com www.txrjy.com alipay.com www.gov.cn; do
+                   weixin.qq.com www.txrjy.com alipay.com www.gov.cn \
+                   single.com angle.cn eagle.com toggle.io triangle.org \
+                   mygooglerless-test.example.com; do
             if check_hit "$d"; then echo "  FAIL $d should not match"; fail=1; else echo "  OK   $d"; fi
           done
 
@@ -99,9 +105,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # checkout@v4 在 pull_request 事件下是 detached HEAD，
-          # 直接 `git pull --rebase` 会报 "not currently on a branch"，
-          # 之后每次重试都同样失败。先切到真实分支。
           git checkout -B main
 
           git config user.name  "github-actions[bot]"

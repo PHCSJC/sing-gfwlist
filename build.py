@@ -9,41 +9,27 @@ Output : dist/gfwlist.json   sing-box rule-set source (version 3)
          dist/gfwlist.txt    flat, human-readable pattern list
          dist/version        build timestamp, UTC, YYYYMMDDHHMM
 
-Why convert instead of shipping gfwlist.txt
--------------------------------------------
-sing-box has no AutoProxy parser. The base64 blob is useless to the core at
-runtime: it has to become `domain` / `domain_suffix` / `domain_keyword`
-entries before a profile can reference it. This script does that conversion
-once, in CI, so the phone only ever loads a compiled rule-set.
-
 AutoProxy -> sing-box mapping
 -----------------------------
     ||example.com        host is example.com or any subdomain   -> domain_suffix
     |http://example.com  exact host only                        -> domain
     .example.com         same as ||                             -> domain_suffix
     example.com          bare token, same as ||                 -> domain_suffix
-    ||goog                token with no dot: AutoProxy treats it as a
-                          substring test                        -> domain_keyword
+    ||gle / ||goog       short bare token (<6 chars, no dot):
+                         emitted as domain_suffix (matches *.gle / *.goog)
+                         so it does NOT substring-match unrelated hosts such
+                         as single.com, angle.cn, or eagle.com
+    ||google             longer bare token (>=6 chars, no dot)  -> domain_keyword
     ||cdn*.foo.com       wildcard in the host collapses to the
-                          suffix                                -> domain_suffix foo.com
-    @@||example.com      exception: every blacklist entry at or below it is
-                          removed, because the profile must NOT proxy it
-    /regex/              no regex matcher in a rule-set; the literal domain
-                          inside is recovered as a keyword/suffix
-
-Two details that silently break the list if handled naively
------------------------------------------------------------
-1. Exceptions. gfwlist ships 32 `@@` lines. `@@||fonts.gstatic.com` exists
-   because that host is reachable from China and proxying it only adds
-   latency. Ignore the exception and `||gstatic.com` swallows it, so fonts
-   break whenever the proxy is down. A rule-set cannot express "match X
-   except Y", so the pruning happens here, at build time, and is visible in
-   dist/gfwlist.txt.
-
-2. Wildcards in a path, not in a host. `||addons.mozilla.org/.../*.xpi` has a
-   `*` in the path; splitting on `*` without separating the host first yields
-   the "domain" `xpi`, which then keyword-matches every URL containing xpi.
-   The host is isolated before any wildcard handling.
+                         suffix                                 -> domain_suffix foo.com
+    @@||example.com      exception: exact/child blacklist entries are pruned.
+                         NOTE: sing-box rule-sets cannot subtract a child
+                         exception (e.g. @@||fonts.gstatic.com) from a broader
+                         parent suffix (gstatic.com) via simple pruning. Any
+                         such shadowed exceptions are reported in build logs so
+                         profiles can add explicit direct rules if desired.
+    /regex/              no regex matcher in a rule-set; literal domains inside
+                         are recovered safely (generic labels filtered out).
 """
 
 import base64
@@ -56,7 +42,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 SRC_URL = "https://raw.githubusercontent.com/gfwlist/gfwlist/master/gfwlist.txt"
-UA = {"User-Agent": "sing-gfwlist-builder/1.0 (+https://github.com/PHCSJC/sing-gfwlist)"}
+UA = {"User-Agent": "sing-gfwlist-builder/1.1 (+https://github.com/PHCSJC/sing-gfwlist)"}
 CACHE = "cache"
 DIST = "dist"
 
@@ -65,10 +51,21 @@ DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$"
 )
 BARE_RE = re.compile(r"^[a-z0-9_-]{2,}$")
+# Minimum length for emitting a bare token or regex literal as domain_keyword.
+# Shorter tokens (notably "gle" and "goog") act as TLD suffixes in practice and
+# cause massive false positives as substrings (single.*, angle.*, eagle.*).
+MIN_KEYWORD_LEN = 6
+GENERIC_KEYWORDS = frozenset({
+    "www", "http", "https", "com", "net", "org", "edu", "gov", "mil",
+    "cn", "io", "co", "app", "dev", "api", "cdn", "static", "img",
+    "mail", "blog", "news", "web", "mobile", "html", "index", "login",
+    "search", "download", "forum", "video", "music", "media", "cloud",
+})
 # `a-z` / `0-9` style character classes left over from a regex body.
 CHARCLASS_RE = re.compile(r"^[a-z0-9]-(?:[a-z0-9]|[a-z0-9]-[a-z0-9])")
 LITERAL_DOMAIN_RE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,63}")
 LITERAL_DOTTED_RE = re.compile(r"[a-z0-9-]+\.(?=[^a-z0-9])")
+SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://", re.I)
 
 
 def log(msg):
@@ -103,11 +100,15 @@ def is_ip(s):
         return False
 
 
+def split_host_part(body):
+    """Strip scheme and cut at path/query/fragment boundary."""
+    stripped = SCHEME_RE.sub("", body.strip())
+    return re.split(r"[/?#]", stripped)[0]
+
+
 def strip_url(u):
     """Reduce an AutoProxy token to a bare host."""
-    u = u.strip()
-    u = re.sub(r"^[a-z][a-z0-9+.-]*://", "", u, flags=re.I)
-    u = re.split(r"[/?#]", u)[0]
+    u = split_host_part(u)
     u = u.split("@")[-1]
     if u.startswith("["):          # [::1]:443
         u = u.split("]")[0].lstrip("[")
@@ -124,37 +125,33 @@ def host_of(body):
     `http://*.pimg.tw/`          -> `pimg.tw`
     `addons.mozilla.org/x/*.xpi` -> `addons.mozilla.org` (the `*` is a path)
     """
-    # The scheme must go first: `http://*.pimg.tw/` split on "/" would yield
-    # the bogus host `http:`.
-    body = re.sub(r"^[a-z][a-z0-9+.-]*://", "", body.strip(), flags=re.I)
-    host_part = re.split(r"[/?#]", body)[0]
+    host_part = split_host_part(body)
     if "*" in host_part:
         tail = host_part.rsplit("*", 1)[-1].lstrip(".")
         return strip_url(tail)
-    return strip_url(body)
+    return strip_url(host_part)
 
 
 def regex_to_patterns(rx):
     """
     Recover usable patterns from an AutoProxy regex.
 
-    A rule-set has no regex matcher, but gfwlist's two regexes are both
-    "host contains this literal" tests:
-
-        /^https?:\\/\\/[^\\/]+blogspot\\.(.*)/   -> every blogspot.<cc>
-        ...\\.xn--ngstr-lra8j\\.com$            -> Google's punycode host
-
-    Dropping them loses all blogspot mirrors, which is the single largest
-    group in the list, so the literal is recovered instead.
+    Guarded against overly generic or short literal fragments (e.g. `www.`,
+    `com.`, `http.`) that would match huge swathes of unrelated traffic if
+    emitted as `domain_keyword`.
     """
     body = rx.strip().strip("/").replace("\\/", "/").replace("\\.", ".").lower()
     out = []
-    # `blogspot.` with no TLD can only be a substring test.
     for m in LITERAL_DOTTED_RE.finditer(body):
-        out.append(("keyword", m.group(0).rstrip(".")))
+        lit = m.group(0).rstrip(".")
+        if len(lit) < MIN_KEYWORD_LEN or lit in GENERIC_KEYWORDS:
+            continue
+        out.append(("keyword", lit))
     for m in LITERAL_DOMAIN_RE.finditer(body):
         lit = m.group(0).strip(".-")
         if CHARCLASS_RE.match(lit):
+            continue
+        if not DOMAIN_RE.match(lit):
             continue
         out.append(("suffix", lit))
     return out
@@ -176,8 +173,6 @@ def parse(text):
 
         if s.startswith("/") and s.endswith("/"):
             if exception:
-                # A negative regex cannot be honoured by a rule-set; report it
-                # instead of pretending it was applied.
                 skipped_regex.append("@@" + s)
                 continue
             patterns = regex_to_patterns(s)
@@ -195,11 +190,9 @@ def parse(text):
         else:
             anchor, body = "suffix", s
 
-        # `|http://*.pimg.tw/` is an exact-anchor rule whose host is a
-        # wildcard: it means "any host under pimg.tw", so the wildcard wins
-        # over the anchor. Treating it as an exact host would only match the
-        # bare `pimg.tw`, which no client ever requests.
-        if "*" in re.sub(r"^[a-z][a-z0-9+.-]*://", "", body.strip(), flags=re.I).split("/")[0]:
+        # Use the exact same host boundary splitting (`[/?#]`) as host_of(),
+        # so wildcards in query/fragment do not flip an exact anchor to suffix.
+        if "*" in split_host_part(body):
             anchor = "suffix"
 
         host = host_of(body)
@@ -208,17 +201,19 @@ def parse(text):
             skipped_other.append(raw.strip())
             continue
         if is_ip(host):
-            # A bare IP cannot live in a domain rule-set; it belongs in an
-            # ip_cidr rule-set. gfwlist has exactly one such line.
             skipped_ip.append(raw.strip())
             continue
 
         if not DOMAIN_RE.match(host):
-            # `||goog` / `||gle` / `||google`: AutoProxy substring tokens.
-            # Keeping them as keywords is what makes every google.<cc> and
-            # googleusercontent-style host match without listing each one.
+            # Bare tokens without a dot (e.g. `||gle`, `||goog`, `||google`).
+            # Short tokens (< 6 chars) are emitted as `domain_suffix` so they
+            # match the TLD (`*.gle`, `*.goog`) instead of substring-matching
+            # unrelated hosts like `single.com` or `angle.cn`.
             if anchor == "suffix" and BARE_RE.match(host) and not exception:
-                keyword.add(host)
+                if len(host) >= MIN_KEYWORD_LEN and host not in GENERIC_KEYWORDS:
+                    keyword.add(host)
+                else:
+                    suffix.add(host)
             else:
                 skipped_other.append(raw.strip())
             continue
@@ -233,10 +228,14 @@ def parse(text):
     return exact, suffix, keyword, exceptions, skipped_regex, skipped_ip, skipped_other
 
 
-def prune(exact, suffix, exceptions):
-    """Drop blacklist entries that an `@@` exception covers."""
+def prune(exact, suffix, keyword, exceptions):
+    """
+    Drop blacklist entries that are equal to or subdomains of an `@@` exception.
+    Also report exceptions that remain shadowed by a broader parent suffix or
+    keyword, since a plain rule-set cannot subtract them from the parent rule.
+    """
 
-    def covered(d):
+    def covered_by_exception(d):
         for e in exceptions:
             if d == e or d.endswith("." + e):
                 return e
@@ -245,11 +244,24 @@ def prune(exact, suffix, exceptions):
     removed = []
     for coll in (exact, suffix):
         for d in list(coll):
-            e = covered(d)
+            e = covered_by_exception(d)
             if e:
                 coll.discard(d)
                 removed.append((d, e))
-    return removed
+
+    shadowed = []
+    for e in sorted(exceptions):
+        reasons = []
+        for s in sorted(suffix):
+            if e == s or e.endswith("." + s):
+                reasons.append("suffix:" + s)
+        for k in sorted(keyword):
+            if k in e:
+                reasons.append("keyword:" + k)
+        if reasons:
+            shadowed.append((e, reasons))
+
+    return removed, shadowed
 
 
 def main():
@@ -271,7 +283,7 @@ def main():
         return 1
 
     exact, suffix, keyword, exceptions, rx, ips, other = parse(text)
-    removed = prune(exact, suffix, exceptions)
+    removed, shadowed = prune(exact, suffix, keyword, exceptions)
     suffix -= exact
 
     if not exact and not suffix and not keyword:
@@ -287,8 +299,6 @@ def main():
         rules["domain_keyword"] = sorted(keyword)
 
     src = {"version": 3, "rules": [rules]}
-    # Two copies on purpose: cache/ is gitignored build scratch, dist/ is
-    # committed so every weekly change shows up as a reviewable diff.
     for path in (os.path.join(CACHE, "rule-set-src.json"),
                  os.path.join(DIST, "gfwlist.json")):
         with open(path, "w", encoding="utf-8", newline="\n") as f:
@@ -300,6 +310,9 @@ def main():
     log("  domain_keyword   : %d %s" % (len(keyword), sorted(keyword)))
     log("  exceptions       : %d" % len(exceptions))
     log("  pruned           : %d %s" % (len(removed), ["%s<=@@%s" % r for r in removed]))
+    log("  shadowed (note)  : %d" % len(shadowed))
+    for e, reasons in shadowed:
+        log("    @@%s shadowed by %s" % (e, ", ".join(reasons)))
     log("  skipped regex    : %d %s" % (len(rx), rx))
     log("  skipped IP       : %d %s" % (len(ips), ips))
     log("  skipped other    : %d %s" % (len(other), other))
