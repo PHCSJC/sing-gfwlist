@@ -61,6 +61,12 @@ BARE_RE = re.compile(r"^[a-z0-9_-]{2,}$")
 # Shorter tokens (notably "gle" and "goog") act as TLD suffixes in practice and
 # cause massive false positives as substrings (single.*, angle.*, eagle.*).
 MIN_KEYWORD_LEN = 6
+# Extra custom suffixes always forced via remote DNS + proxy (survives upstream rebuilds).
+EXTRA_DOMAIN_SUFFIX = (
+    "google.cn",
+    "googleapis.cn",
+    "gstatic.cn",
+)
 GENERIC_KEYWORDS = frozenset({
     "www", "http", "https", "com", "net", "org", "edu", "gov", "mil",
     "cn", "io", "co", "app", "dev", "api", "cdn", "static", "img",
@@ -297,6 +303,7 @@ def main():
 
     exact, suffix, keyword, exceptions, rx, ips, other = parse(text)
     removed, shadowed = prune(exact, suffix, keyword, exceptions)
+    suffix.update(EXTRA_DOMAIN_SUFFIX)
     suffix -= exact
 
     if not exact and not suffix and not keyword:

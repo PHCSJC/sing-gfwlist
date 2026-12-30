@@ -78,7 +78,7 @@ jobs:
                    raw.githubusercontent.com api.openai.com claude.ai \
                    fonts.gstatic.com dl.google.com cdn.ampproject.org \
                    abc.blogspot.de www.pimg.tw akamaihd.net wordpress.com \
-                   forms.gle pki.goog; do
+                   forms.gle pki.goog google.cn www.google.cn services.googleapis.cn fonts.googleapis.cn www.gstatic.cn; do
             if check_hit "$d"; then echo "  OK   $d"; else echo "  FAIL $d"; fail=1; fi
           done
 
