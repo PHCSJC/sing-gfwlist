@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # gfwlist 每 6 小时自更新一次；每周一、周四 03:00 UTC（北京时间 11:00）跟一次。
-    - cron: '0 3 * * 1,4'
+    - cron: '0 3 * * *'
   push:
     branches: [ main ]
     paths:
