@@ -1716,6 +1716,7 @@ google.ch
 google.ci
 google.cl
 google.cm
+google.cn
 google.co.ao
 google.co.bw
 google.co.ck
@@ -1890,6 +1891,7 @@ google.vg
 google.vn
 google.vu
 google.ws
+googleapis.cn
 googleapis.com
 googleapps.com
 googlearth.com
@@ -1948,6 +1950,7 @@ grokipedia.com
 ground.news
 gsearch.media
 gsp.target.com
+gstatic.cn
 gstatic.com
 gtricks.com
 gtv.org
